@@ -27,6 +27,30 @@ def summarise(points):
             "idw": round(sum(v * x for v, x in zip(vals, w)) / sum(w))}
 
 
+STALE_HOURS = 2   # a monitor whose WAQI report is this much older than the newest one is left out
+
+
+def _drop_stale(mons):
+    """WAQI keeps showing a monitor's last value when it stops updating (e.g. a reading stuck for a
+    day). Keep only monitors reported within STALE_HOURS of the newest report in the list."""
+    from datetime import datetime, timedelta
+
+    def when(m):
+        try:
+            return datetime.fromisoformat(str(m.get("time")).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+    times = [t for t in map(when, mons) if t is not None]
+    if not times:
+        return mons
+    try:
+        newest = max(times)
+        fresh = [m for m in mons if when(m) is not None and newest - when(m) <= timedelta(hours=STALE_HOURS)]
+    except TypeError:                     # mixed naive/aware timestamps: don't guess
+        return mons
+    return fresh or mons
+
+
 def area_reading(waqi, lat, lng, radius_km=5.0, max_radius_km=8.0, min_n=2):
     d = max_radius_km / 111.0
     raw = waqi.stations_in_bounds([lat - d, lng - d, lat + d, lng + d])
@@ -41,6 +65,7 @@ def area_reading(waqi, lat, lng, radius_km=5.0, max_radius_km=8.0, min_n=2):
         mons.append({"name": name, "aqi": aqi, "km": round(_dist_km(lat, lng, slat, slng), 1),
                      "time": (s.get("station") or {}).get("time"), "aqi_waqi": s.get("aqi_waqi"),
                      "uid": s.get("uid")})
+    mons = _drop_stale(mons)
     mons.sort(key=lambda m: m["km"])
     used = [m for m in mons if m["km"] <= radius_km]
     r = radius_km

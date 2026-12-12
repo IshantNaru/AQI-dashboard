@@ -7,12 +7,27 @@ Endpoints used:
   GET /feed/@{uid}/?token=...           -> feed by station uid
   GET /map/bounds/?latlng=...&token=... -> all stations in bounding box
 """
+import re
+
 import requests
 
 from aqi_math import waqi_to_us2024
 
 # Every AQI this client returns is on the 2024 US scale (same as the rest of the app); WAQI's own
 # number is kept as "aqi_waqi" / "iaqi_waqi" for reference and verification.
+
+
+_SECRET_RES = (re.compile(r"((?:token|appid|key|api_key)=)[^&\s'\")]+", re.I),      # query-string keys
+               re.compile(r"(/api/area/csv/)[^/\s]+", re.I))                        # NASA FIRMS map key
+
+
+def redact(text):
+    """Hide API keys in error text and log lines (token=abc… → token=***). Used by this client and by
+    the dashboard's log formatter, since request errors quote the full URL."""
+    text = str(text)
+    for rx in _SECRET_RES:
+        text = rx.sub(r"\1***", text)
+    return text
 
 
 class WAQIClient:
@@ -26,36 +41,43 @@ class WAQIClient:
             )
         self.token = token
 
+    def _get(self, url, params=None, timeout=10):
+        """requests.get + raise_for_status, with the token removed from any error text: requests puts
+        the full URL (token included) in its exceptions, which would end up in dashboard.log."""
+        try:
+            r = requests.get(url, params=params, timeout=timeout)
+            r.raise_for_status()
+            return r
+        except requests.RequestException as e:
+            raise RuntimeError(redact(str(e))) from None
+
     def by_city(self, city: str):
         if not city:
             return None
-        r = requests.get(
+        r = self._get(
             f"{self.BASE}/feed/{city}/",
             params={"token": self.token}, timeout=10,
         )
-        r.raise_for_status()
         d = r.json()
         if d.get("status") != "ok":
             return None
         return self._parse_feed(d["data"])
 
     def by_geo(self, lat: float, lng: float):
-        r = requests.get(
+        r = self._get(
             f"{self.BASE}/feed/geo:{lat};{lng}/",
             params={"token": self.token}, timeout=10,
         )
-        r.raise_for_status()
         d = r.json()
         if d.get("status") != "ok":
             return None
         return self._parse_feed(d["data"])
 
     def by_uid(self, uid: int):
-        r = requests.get(
+        r = self._get(
             f"{self.BASE}/feed/@{uid}/",
             params={"token": self.token}, timeout=10,
         )
-        r.raise_for_status()
         d = r.json()
         if d.get("status") != "ok":
             return None
@@ -66,7 +88,7 @@ class WAQIClient:
         latlng_box = [lat1, lng1, lat2, lng2].
         Returns list of station dicts with lat, lon, uid, aqi, station.
         """
-        r = requests.get(
+        r = self._get(
             f"{self.BASE}/map/bounds/",
             params={
                 "latlng":   ",".join(str(x) for x in latlng_box),
@@ -75,7 +97,6 @@ class WAQIClient:
             },
             timeout=15,
         )
-        r.raise_for_status()
         d = r.json()
         if d.get("status") != "ok":
             return []

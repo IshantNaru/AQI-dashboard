@@ -1197,7 +1197,8 @@ class DashboardWindow(QMainWindow):
             try:
                 png, note = self._render_png(mode, day)
             except Exception as e:
-                self._reply_async(lambda: ph.send("↩ Graph failed", str(e)[:150], 3))
+                err_txt = str(e)[:150]        # `e` is cleared when the except block ends; the reply runs later
+                self._reply_async(lambda: ph.send("↩ Graph failed", err_txt, 3))
                 return
 
             def job():
@@ -1925,7 +1926,12 @@ def _setup_logging():
     from logging.handlers import RotatingFileHandler
     log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.log")
     h = RotatingFileHandler(log_path, maxBytes=200_000, backupCount=1, encoding="utf-8")
-    h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    from waqi import redact
+
+    class _Redacting(logging.Formatter):          # request errors quote full URLs, keys included
+        def format(self, record):
+            return redact(super().format(record))
+    h.setFormatter(_Redacting("%(asctime)s %(levelname)s %(message)s"))
     log = logging.getLogger("aqi")
     log.setLevel(logging.INFO)
     log.addHandler(h)

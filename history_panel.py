@@ -1,11 +1,13 @@
 """
 History window — charts of what the background recorder has logged.
 
-Day and Month views: one PM2.5 chart (shaded by the US EPA 2024 PM2.5 categories). Each point's label
-is "PM2.5 (AQI …)", with ", PM10" when PM10 sets the AQI. Below it, a thin weather strip on the same
+Day and Month views: one PM2.5 chart (shaded by the US EPA 2024 PM2.5 categories), left axis PM2.5,
+right axis the US AQI at the same height. Point labels show PM2.5; each line's peak, low and latest point
+also show the AQI, and ", PM10" marks hours when PM10 sets it. Below it, a thin weather strip on the same
 time axis (wind speed + direction arrows, mixing-layer height). One colour per location. Hollow rings =
-WAQI live readings (turned back into PM2.5). Shaded band = lowest–highest of your area's monitors.
-The y-axis is your normal range (same height every day); readings above it are ▲ markers.
+WAQI live readings for hours not published yet; a faint dotted line = the earlier live readings, with
+1–2 h gaps bridged by a grey dashed line the app interpolates. Shaded band = lowest–highest of your
+area's monitors. The y-axis is your normal range (same height every day); readings above it are ▲ markers.
 
 Day view:   x = time of day (each hourly average plotted at mid-hour).
 Month view: one point per day — EPA daily AQI (from the 24-h mean) and mean PM2.5.
@@ -34,6 +36,7 @@ from aqi_math import live_row_aqi, pm25_to_aqi, aqi_to_pm25, waqi_to_pm25
 TARGET_COLORS = {"home": "#7aa2f7", "tracked": "#ff7a93"}
 INDOOR_COLORS = ["#3ecf8e", "#f7d154", "#c084fc", "#38bdf8"]
 OUTDOOR_COLOR = "#ef4444"
+INTERP_COLOR = QColor(235, 235, 245, 150)   # app-interpolated stretch of the live line: grey, not a reading
 WIND_COLOR = "#67e8f9"           # weather strip: wind speed line + direction arrows
 BLH_COLOR = "#94a3b8"            # weather strip: mixing-layer height (shaded)
 BG, CARD, GRID, TEXT, MUTED = "#0e0e16", "#1c1c28", "#2a2a3e", "#d8d8e8", "#8a8aa3"
@@ -211,6 +214,7 @@ class _LabelLayer:
         self.markers = []
         self.obstacles = []                       # (series, x, y) points labels must not cover (WAQI rings)
         self.band_names = []                      # (series, x, y, item): category names inside the bands
+        self.tags = []                            # (series list, item): faint captions hugging a line from above
         self.header = None
         chart.plotAreaChanged.connect(self.layout)
 
@@ -235,6 +239,18 @@ class _LabelLayer:
         it.setBrush(QBrush(c))
         it.setZValue(2)
         self.band_names.append((series, x, y, it))
+
+    def add_tag(self, series_list, text, color):
+        """A small faded caption ("5 monitors · published") that sits just above its line, at the first
+        flat stretch with room, after every value label is placed (it never pushes a number out)."""
+        it = _QGSTI(text, self.chart)
+        f = QFont("Segoe UI"); f.setPointSizeF(max(6.0, 7.0 * self.scale)); f.setItalic(True)
+        it.setFont(f)
+        c = QColor(color); c.setAlpha(150)
+        it.setBrush(QBrush(c))
+        it.setZValue(3)
+        it.hide()
+        self.tags.append(([s for s in series_list if s.count()], it))
 
     def set_header(self, html, pt):
         from PySide6.QtWidgets import QGraphicsTextItem
@@ -330,6 +346,43 @@ class _LabelLayer:
             placed.append(spot.adjusted(-1, -1, 1, 1))
             it.setPos(spot.topLeft())
             it.show()
+        for series_list, it in self.tags:
+            lines = [s for s in series_list if s.count() >= 2]   # anchor on real line stretches, not lone dots
+            pts = sorted((self.chart.mapToPosition(p, s) for s in lines for p in s.points()), key=lambda q: q.x())
+            it.hide()
+            if len(pts) < 2:
+                continue
+            br = it.boundingRect()
+            w, h = br.width(), br.height()
+
+            def span_ys(x0, x1):                     # screen y of the line under [x0, x1]
+                ys = [q.y() for q in pts if x0 <= q.x() <= x1]
+                for a, b in zip(pts, pts[1:]):       # include the line where it crosses the edges
+                    for xe in (x0, x1):
+                        if a.x() < xe < b.x() and b.x() - a.x() < 3 * w:
+                            ys.append(a.y() + (b.y() - a.y()) * (xe - a.x()) / (b.x() - a.x()))
+                return ys
+
+            # flattest stretches first, so the caption follows the line instead of floating off a spike
+            order = sorted(range(len(pts)), key=lambda i: abs(pts[min(i + 1, len(pts) - 1)].y()
+                                                              - pts[max(i - 1, 0)].y()))
+            spot = None
+            for side in ("above", "below"):          # above the line if there's room anywhere, else below
+                for i in order:
+                    x0 = min(max(pts[i].x() - w / 2, pa.left() + 2), pa.right() - w - 2)
+                    ys = span_ys(x0, x0 + w)
+                    if not ys:
+                        continue
+                    r = (QRectF(x0, min(ys) - h - 3, w, h) if side == "above" else QRectF(x0, max(ys) + 3, w, h))
+                    if bounds.contains(r) and not any(r.intersects(q) for q in placed):
+                        spot = r
+                        break
+                if spot is not None:
+                    break
+            if spot is not None:
+                placed.append(spot.adjusted(-2, -1, 2, 1))
+                it.setPos(spot.topLeft())
+                it.show()
 
 
 def _brief_name(label):
@@ -420,9 +473,11 @@ class HistoryWindow(QWidget):
                              f"{'font-weight:700;' if bold else ''} }}")
             cb.toggled.connect(self.reload)
             return cb
-        self.live_cb = toggle("○  Live readings (hours not yet published)", TEXT, True,
-                              "WAQI's live readings for the latest hours, before the government feed publishes "
-                              "them. Replaced by the measured point once the hour is published.")
+        self.live_cb = toggle("○ ┈  Live readings (rings now, faint dotted line earlier)", TEXT, True,
+                              "Rings: WAQI's live readings for the latest hours, before the government feed "
+                              "publishes them. Faint dotted line: the live readings as they came in for the earlier "
+                              "hours, kept so you can compare them with the published line, and so hours the "
+                              "government feed never published aren't blank. Hover for PM2.5 and AQI.")
         self.spread_cb = toggle("▒  Spread of your monitors", TARGET_COLORS["home"], False,
                                 "Band behind 'Your area': lowest to highest of its monitors each hour. Narrow = they "
                                 "agree; wide = they disagree (or one is faulty).")
@@ -431,7 +486,8 @@ class HistoryWindow(QWidget):
         self.weather_cb = toggle("🌬  Weather strip", WIND_COLOR, True,
                                  "Wind speed and direction and mixing-layer height under the chart, on the same time "
                                  "axis (temperature and humidity in the tooltip).")
-        self.values_cb = toggle("123  Values on points", TEXT, True, "PM2.5 (AQI) printed above each point.")
+        self.values_cb = toggle("123  Values on points", TEXT, True,
+                                "PM2.5 printed by each point; the peak, the lowest and the latest also show the AQI.")
         self.layers_btn = QToolButton()
         self.layers_btn.setText("Layers  ▾")
         self.layers_btn.setPopupMode(QToolButton.InstantPopup)
@@ -526,6 +582,10 @@ class HistoryWindow(QWidget):
                     parts.append(f"<span style='color:{TARGET_COLORS[k]}'>━ {self.labels.get(k, k)}</span>")
             if self.mode == "day" and self.live_cb.isChecked() and getattr(self, "_rings_drawn", False):
                 parts.append(f"<span style='color:{TEXT}'>○ Live, not yet published</span>")
+            if self.mode == "day" and self.live_cb.isChecked() and getattr(self, "_trace_drawn", False):
+                parts.append(f"<span style='color:{MUTED}'>┈ Live, as it came in</span>")
+            if self.mode == "day" and self.live_cb.isChecked() and getattr(self, "_bridge_drawn", False):
+                parts.append(f"<span style='color:{INTERP_COLOR.name()}'>╌ Interpolated by the app (1–2 h gap)</span>")
             if self.spread_cb.isChecked():
                 parts.append(f"<span style='color:{TARGET_COLORS['home']}'>▒ Spread of your monitors</span>")
             if self.mode == "day" and self.avg_cb.isChecked():
@@ -665,6 +725,13 @@ class HistoryWindow(QWidget):
             "○ Rings: live readings (WAQI) for the latest hours, before the government feed publishes them "
             "(it runs 1–2 h behind). Each ring sits at the middle of its hour, where the measured point will appear; "
             "once that hour is published, the ring is replaced by the point.",
+            "┈ Faint dotted line (same colour as its location): the live readings as they came in for the earlier "
+            "hours, with no numbers on it (hover for PM2.5 and AQI). For Your area it is the median of the 3 monitors "
+            "WAQI carries, against 5 for the published line, so a small gap between them is normal. Where the "
+            "government feed published nothing (hatched), it is the only reading for that hour.",
+            f"<span style='color:{INTERP_COLOR.name()}'>╌ Grey dashed stretch</span>: one or two hours with no live "
+            "reading, bridged by the app with a straight line between the readings either side (interpolated, not "
+            "measured). Longer gaps are left open.",
             f"<span style='color:{WIND_COLOR}'>Weather strip</span>: wind speed (line; arrows show where it blows to) "
             "and mixing-layer height (grey area; the red zone below 300 m traps pollution).",
             f"Background shading: {bands}. The y-axis is your normal range, the same every day; ▲ = a reading above it, "
@@ -694,7 +761,7 @@ class HistoryWindow(QWidget):
                 short = str(self.labels.get(k, k)).split(" (")[0].split(":")[0]
                 parts.append(f"<span style='color:{TARGET_COLORS[k]}'>━ {short}</span>")
         if self.mode == "day" and self.live_cb.isChecked():
-            parts.append(f"<span style='color:{MUTED}'>○ live</span>")
+            parts.append(f"<span style='color:{MUTED}'>○ ┈ live</span>")
         if self.spread_cb.isChecked():
             parts.append(f"<span style='color:{TARGET_COLORS['home']}'>▒ spread</span>")
         if self.mode == "day" and self.avg_cb.isChecked():
@@ -856,8 +923,8 @@ class HistoryWindow(QWidget):
         """(axis top, clamp level or None). The axis top IS the bound: points above it are drawn on
         the top edge as ▲ markers with their real values.
         fixed=True (Day/Month views): the axis is your normal range on every day, so the same value is
-        the same height on any day. It is raised only when more than ~5 % of the points would sit
-        above it, so a very bad day shows 1–3 markers, not a row of them.
+        the same height on any day. It is raised only when more than ~10 % of the points would sit
+        above it, so a very bad day shows a few markers, not a row of them.
         fixed=False (Purifier view): the axis fits the data unless it exceeds your normal range × 1.2."""
         vals = sorted((p.y() for k, s in plots if k == kind and id(s) not in self._no_rank
                        for p in s.points()), reverse=True)
@@ -984,6 +1051,8 @@ class HistoryWindow(QWidget):
         self._texts = {}                        # (series id, x) → label text
         self._wx_brief = ""
         self._rings_drawn = False
+        self._trace_drawn = False
+        self._bridge_drawn = False
         self._no_rank = set()                   # series not counted when choosing the axis (indoor overlay)
         self._fresh_charts()
         self._layers = [_LabelLayer(self.main_chart, self.ui_scale), _LabelLayer(self.wx_chart, self.ui_scale)]
@@ -1227,6 +1296,7 @@ class HistoryWindow(QWidget):
         plots, notes, src, stats = [], [], {}, []
         self._texts = {}
         hidden_rings, missing, last_ends = {}, {}, []
+        live_hours, tags = {}, []                 # hours on the faint live line; captions for the lines
         spread_runs, spread_tips = [], {}
         now = datetime.now().astimezone()
         for key, cb in self.checks.items():
@@ -1241,10 +1311,12 @@ class HistoryWindow(QWidget):
                 label = f"{label} — {METHOD_NAMES[self.method]}"
             tips = {}
             p_s, prev = self._line(col, tips), None
+            pub_segs = [p_s]
             for t, r in rows:
                 if prev is not None and t - prev > timedelta(hours=1):     # gap → break line
                     plots.append(("pm", p_s))
                     p_s = self._line(col, tips)
+                    pub_segs.append(p_s)
                 xm = _ms(t + timedelta(minutes=30))
                 a, p, p10 = _num(r.get(ca)), _num(r.get(c25)), _num(r.get(c10))
                 p_s.append(xm, p)
@@ -1288,12 +1360,13 @@ class HistoryWindow(QWidget):
                     plots.append(("pm", s24))
 
             if self.live_cb.isChecked():
-                ltips = {}
+                ltips, ttips = {}, {}
                 ring = self._dots(col, ltips, size=11, ring=True)
                 line_stn = _short(rows[-1][1].get("station")).lower() if rows else ""
                 # hours the measured line already covers (monitors label hours at :00 or :30)
-                covered = {(t + timedelta(minutes=15)).replace(minute=0, second=0, microsecond=0) for t, _ in rows}
-                seen_hours = set()
+                pub = {(t + timedelta(minutes=15)).replace(minute=0, second=0, microsecond=0): r for t, r in rows}
+                last_pub = max(pub) if pub else None
+                by_hour = {}                          # hour → its latest live poll (the most complete value)
                 for r in live:
                     if r["target"] != key:
                         continue
@@ -1308,31 +1381,114 @@ class HistoryWindow(QWidget):
                     pm = waqi_to_pm25(raw) if _num(raw) is not None else (aqi_to_pm25(a24) if a24 is not None else None)
                     # WAQI stamps each reading with the END of its hour (checked on 350 hours of your data:
                     # aligned that way, the same monitor agrees with OpenAQ to a median 5 µg/m³; aligned to the
-                    # hour's start, 26). So the ring belongs to the hour before t, drawn at that hour's middle,
-                    # exactly where the line's point for the same hour sits. Hours the line already covers get no
-                    # ring: one number per hour, the measured one. Rings are the live preview of later hours.
-                    if not t:
+                    # hour's start, 26). So a live value belongs to the hour before t, drawn at that hour's
+                    # middle, exactly where the line's point for the same hour sits.
+                    if not t or pm is None:
                         continue
                     hour = (t - timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
-                    if hour in covered or hour in seen_hours:
+                    if not (start <= hour < end):
                         continue
-                    if pm is not None and start <= hour < end:
-                        seen_hours.add(hour)
-                        xr = _ms(hour + timedelta(minutes=30))
+                    polled = r.get("polled_at_local") or ""
+                    if hour not in by_hour or polled >= by_hour[hour][0]:
+                        by_hour[hour] = (polled, r, t, pm, raw, a24)
+                # Rings: the live preview of hours the government feed hasn't published YET (after its last
+                # published hour, within the last 6 h). Every other live hour goes on the faint dotted line,
+                # including hours that were never published, so a hatched gap still shows what the air did.
+                recent = now - timedelta(hours=6)
+                trace, n_live = [], []
+                for hour in sorted(by_hour):
+                    _, r, t, pm, raw, a24 = by_hour[hour]
+                    xr = _ms(hour + timedelta(minutes=30))
+                    parts = r.get("waqi_parts")
+                    n = len([q for q in (parts or "").split(";") if q.strip()]) or 1
+                    waqi_s = (f"<br><span style='color:#8a8aa3'>estimated from WAQI's index {float(raw):.0f} "
+                              f"(older US table)</span>" if _num(raw) is not None else "")
+                    parts_s = f"<br><span style='color:#8a8aa3'>{parts}</span>" if parts else ""
+                    aqi_s = f" · US AQI {a24:.0f} ({aqi_category_name(a24)})" if a24 is not None else ""
+                    pending_hour = hour not in pub and (last_pub is None or hour > last_pub) and hour >= recent
+                    if pending_hour:
                         ring.append(xr, pm)
-                        parts = r.get("waqi_parts")
                         ltips[xr] = (f"Live (WAQI) — {_short(r.get('waqi_station'))}<br>"
-                                         f"{hour:%H:%M}–{t:%H:%M} average, not yet published by the government feed<br>"
-                                         f"<b>PM2.5 ≈ {pm:.0f} µg/m³</b>"
-                                         + (f" (AQI {a24:.0f})" if a24 is not None else "")
-                                         + (f"<br><span style='color:#8a8aa3'>estimated from WAQI's index "
-                                            f"{float(raw):.0f} (older US table)</span>" if _num(raw) is not None else "")
-                                         + (f"<br><span style='color:#8a8aa3'>{parts}</span>" if parts else "")
-                                         + ("<br><span style='color:#8a8aa3'>WAQI carries 3 of your 5 monitors, so this "
-                                            "can differ a little from the measured line</span>" if key == "home" else ""))
-                        src.setdefault(key, [label, "", set()])[2].add(_short(r.get("waqi_station")))
+                                     f"{hour:%H:%M}–{t:%H:%M} average, not yet published by the government feed<br>"
+                                     f"<b>PM2.5 ≈ {pm:.0f} µg/m³</b>{aqi_s}{waqi_s}{parts_s}"
+                                     + (f"<br><span style='color:#8a8aa3'>median of the {n} of your monitors WAQI "
+                                        f"has fresh readings for, so it can differ from the measured line</span>"
+                                        if key == "home" else ""))
+                    else:
+                        trace.append((hour, xr, pm))
+                        n_live.append(n)
+                        pr = pub.get(hour)
+                        pv = _num(pr.get(c25)) if pr else None
+                        if pv is not None:
+                            pn = len([q for q in (pr.get("monitors_used") or "").split(";") if q.strip()])
+                            cmp_s = (f"<br>Published later for this hour: <b>{pv:.0f}</b> µg/m³"
+                                     + (f" ({pn} monitors)" if pn > 1 else ""))
+                        else:
+                            cmp_s = "<br><span style='color:#f59e42'>The government feed never published this hour."
+                            cmp_s += "</span>"
+                        ttips[xr] = (f"Live (WAQI), as it came in — {_short(r.get('waqi_station'))}<br>"
+                                     f"{hour:%H:%M}–{t:%H:%M}<br><b>PM2.5 ≈ {pm:.0f} µg/m³</b>{aqi_s}"
+                                     f"{cmp_s}{waqi_s}{parts_s}")
+                    src.setdefault(key, [label, "", set()])[2].add(_short(r.get("waqi_station")))
                 plots.append(("pm", ring))
                 self._rings_drawn = self._rings_drawn or ring.count() > 0
+                if trace:
+                    tcol = QColor(col); tcol.setAlpha(130)
+                    segs, cur, prev_h = [], [], None
+                    for hour, xr, pm in trace:            # break where a live hour is missing
+                        if prev_h is not None and hour - prev_h > timedelta(hours=1):
+                            segs.append(cur); cur = []
+                        cur.append((hour, xr, pm)); prev_h = hour
+                    segs.append(cur)
+                    trace_series = []
+                    for seg in segs:
+                        if len(seg) == 1:                 # a lone hour can't make a line: a small faint dot
+                            d = QScatterSeries()
+                            d.setMarkerSize(6 * self.pen_scale)
+                            d.setColor(tcol); d.setPen(QPen(Qt.NoPen))
+                            d.hovered.connect(lambda p, on, tt=ttips: on and self._tip(tt, p))
+                            d.append(seg[0][1], seg[0][2])
+                            plots.append(("live", d))
+                            continue
+                        ls = QLineSeries()
+                        pen = QPen(tcol); pen.setWidthF(1.7 * self.pen_scale)
+                        pen.setStyle(Qt.DotLine); pen.setCapStyle(Qt.RoundCap)
+                        ls.setPen(pen)
+                        ls.hovered.connect(lambda p, on, tt=ttips: on and self._tip(tt, p))
+                        for _, xr, pm in seg:
+                            ls.append(xr, pm)
+                        plots.append(("live", ls))
+                        trace_series.append(ls)
+                    # 1–2 missing live hours between two readings: a grey stretch the APP draws (straight line,
+                    # i.e. linear interpolation). Grey, not the location's colour, because it is not a reading.
+                    for a, b in zip(segs, segs[1:]):
+                        (h0, x0, v0), (h1, x1, v1) = a[-1], b[0]
+                        miss = int((h1 - h0).total_seconds() // 3600) - 1
+                        if not 1 <= miss <= 2:
+                            continue
+                        br = QLineSeries()
+                        pen = QPen(INTERP_COLOR); pen.setWidthF(1.5 * self.pen_scale)
+                        pen.setStyle(Qt.CustomDashLine); pen.setDashPattern([3, 3])   # dashed, not dotted
+                        br.setPen(pen)
+                        br.append(x0, v0); br.append(x1, v1)
+                        gap_txt = (f"{h0 + timedelta(hours=1):%H:%M}–{h1:%H:%M}")
+                        btip = {(x0 + x1) / 2: (f"<b>Interpolated by the app</b> — no live reading for {gap_txt}"
+                                                f"<br>Straight line between {v0:.0f} ({h0:%H:%M}) and {v1:.0f} "
+                                                f"({h1:%H:%M}) µg/m³<br><span style='color:#8a8aa3'>Drawn grey because "
+                                                f"it is estimated, not measured.</span>")}
+                        br.hovered.connect(lambda p, on, tt=btip: on and self._tip(tt, p))
+                        plots.append(("live", br))
+                        self._bridge_drawn = True
+                    self._trace_drawn = True
+                    live_hours.setdefault(label, set()).update(h for h, _, _ in trace)
+                    nl = max(set(n_live), key=n_live.count)
+                    tags.append((trace_series, f"{nl} monitor{'s' if nl > 1 else ''}{' only' if key == 'home' else ''}"
+                                               f" · live", col))
+                    counts = [len([q for q in (r.get("monitors_used") or "").split(";") if q.strip()]) or 1
+                              for _, r in rows]
+                    if counts:
+                        npub = max(set(counts), key=counts.count)
+                        tags.append((pub_segs, f"{npub} monitor{'s' if npub > 1 else ''} · published", col))
 
             have = {t.replace(minute=0) for t, _ in rows}
             if have:
@@ -1398,11 +1554,17 @@ class HistoryWindow(QWidget):
                 band.setPen(QPen(Qt.NoPen))
                 self._add(self.main_chart, band, xp, yp)
         for kind, s in plots:
+            if kind == "live":                    # live points don't move the axis; above it → top edge
+                for i, p in enumerate(s.points()):
+                    if p.y() > yp.max():
+                        s.replace(i, QPointF(p.x(), yp.max()))
             if s.count():
                 self._add(self.main_chart, s, xp, yp)
         for kind, sr in plots:
             if isinstance(sr, QScatterSeries) and id(sr) not in self._labelled:
                 self._layers[0].obstacles += [(sr, p.x(), p.y()) for p in sr.points()]
+        for series_list, text, col in tags:
+            self._layers[0].add_tag(series_list, text, col)
         self._finish_chart(self.main_chart, self._layers[0], xp, yp, ceil_p, lab_p, out_p, "µg/m³")
         if self.weather_cb.isChecked():
             notes.append(self._draw_weather(start, end, self._x_axis(x_lo, x_hi, "HH:mm", nt, None)))
@@ -1417,24 +1579,35 @@ class HistoryWindow(QWidget):
         for label, gs in missing.items():
             if gs:
                 spans = ", ".join(f"{a.strftime('%H:%M')}–{b.strftime('%H:%M')}" for a, b in gs)
+                lh = live_hours.get(label, set())
+                cover = sum(1 for a, b in gs for k in range(int((b - a).total_seconds() // 3600))
+                            if a + timedelta(hours=k) in lh)
                 notes.append(f"<span style='color:#f59e42'>⚠ {label}: no hourly data from OpenAQ for {spans} "
-                             f"(hatched). The app re-checks every 15 min and fills these in if OpenAQ publishes them.</span>")
+                             f"(hatched). The app re-checks every 15 min and fills these in if OpenAQ publishes them."
+                             + (f" The faint dotted line shows the live readings for {cover} of those hours." if cover
+                                else "") + "</span>")
         for label, names in hidden_rings.items():
-            notes.append(f"<span style='color:#8a8aa3'>WAQI rings hidden for {label}: WAQI's nearest monitor is "
+            notes.append(f"<span style='color:#8a8aa3'>Live readings hidden for {label}: WAQI's nearest monitor is "
                          f"{', '.join(sorted(names))}, a different monitor, so comparing them would mislead.</span>")
         lag = ("<br><span style='color:#8a8aa3'>Lines = OpenAQ hourly averages (arrive ~2 h late). Each label: PM2.5 "
                "µg/m³ (peak, low and latest also show the AQI; the right axis gives the AQI at any height); “PM10” "
                "marks hours when PM10, not PM2.5, sets the AQI. "
                "Rings = live readings (WAQI) for the hours the government feed hasn't published yet, turned back "
                "into PM2.5 and drawn at the middle of their hour, like the line's points. Once an hour is published "
-               "its ring disappears and the measured point takes its place.</span>")
+               "its ring disappears and the measured point takes its place. The faint dotted line keeps the live "
+               "readings for the earlier hours, to compare with the published line and to fill hours it never got."
+               "</span>")
         self._set_source(src)
         status = []
         if pending:
             status.append(f"⏳ from {pending[0]:%H:%M} not published yet (OpenAQ is 1–2 h behind)")
         for label, gs in missing.items():
             if gs:
-                status.append(f"⚠ {_brief_name(label)}: no data " + ", ".join(f"{a:%H:%M}–{b:%H:%M}" for a, b in gs))
+                lh = live_hours.get(label, set())
+                covered_gap = any(a + timedelta(hours=k) in lh for a, b in gs
+                                  for k in range(int((b - a).total_seconds() // 3600)))
+                status.append(f"⚠ {_brief_name(label)}: no data " + ", ".join(f"{a:%H:%M}–{b:%H:%M}" for a, b in gs)
+                              + (" (live shown dotted)" if covered_gap else ""))
         main_out = sorted({(px, py) for _, px, py, _, m in out_p if m})
         if main_out:
             status.append("▲ above the axis: " + ", ".join(

@@ -134,16 +134,18 @@ Each hour, the app takes every government monitor within your radius (5 km by de
 
 It's tested, not assumed. **Leave-one-out cross-validation** hides one monitor at a time, predicts
 it from the others, and measures the error: thousands of predictions on the app's own recordings
-(826 hours, 4 Oct – 13 Nov 2026, 5 monitors):
+(1,470 hours, 4 Oct – 12 Dec 2026, 5 monitors):
 
 | Method | Typical error (MAE) | If one monitor reads **half** (sprinklers nearby) | If one reads **double** (fire nearby) |
 |---|---|---|---|
-| **Median** | **37.2 µg/m³** | area value moves **7.3%** on average | **9.5%** |
-| Average | 38.1 µg/m³ | 10.2% | 20.5% |
-| Distance-weighted | 41.6 µg/m³ | 10.2% | 20.5% |
+| **Median** | 40.1 µg/m³ | area value moves **8.0%** on average | **11.0%** |
+| Average | **39.3 µg/m³** | 10.3% | 20.7% |
+| Distance-weighted | 44.8 µg/m³ | 10.3% | 20.7% |
 
-The median is the most accurate here **and** the hardest for one faulty or tampered monitor to pull
-off course. The app re-runs these tests daily (`data/evaluation_report.txt`), and `method_test.py`
+With more data the average is now very slightly more accurate than the median (39.3 vs 40.1, a 2%
+difference; on the first 826 hours the median led, 37.2 vs 38.1). The median stays the default because
+one faulty or tampered monitor moves it about **half as much**, which matters more for an app built
+not to be fooled by a single monitor. The app re-runs these tests daily (`data/evaluation_report.txt`), and `method_test.py`
 explains the method in full (see `METHOD_TEST.md`).
 
 ### 4. History graphs
@@ -167,6 +169,18 @@ the government monitors didn't publish.*
 - **Live readings for the latest hours:** the government feed runs 1–2 h behind, so hours it hasn't
   published yet show as rings (WAQI's live readings turned back into PM2.5), each at the middle of
   its hour. When the hour is published, the measured point replaces the ring.
+- **Live history as a faint dotted line:** the live readings for earlier hours stay on the chart as a
+  faint dotted line in the same colour, with no numbers (hover for PM2.5, AQI and the value published
+  later). It lets you compare live with published, and where the government feed never published an
+  hour (hatched), it is the only reading left. Small captions say how many monitors each line uses
+  ("3 monitors only · live", "5 monitors · published"). It only exists for hours the app was running
+  and WAQI published a new hour; WAQI's free feed has no history, so missed hours can't be recovered.
+- **Interpolated stretches are marked:** a gap of 1–2 hours in the live line is bridged by a **grey
+  dashed** line, a straight line the app draws between the readings either side. It's grey because
+  it's an estimate, not a reading; longer gaps stay open.
+- **Stale monitors are skipped:** WAQI keeps showing a monitor's last value when it stops updating
+  (a value stuck for hours). The live median, and the live "Your locality" card, leave out any
+  monitor whose report is more than 2 hours older than the newest one.
 - **Weather strip:** under the chart, with its own time axis: wind speed with direction arrows and the
   mixing-layer height (how deep the air can mix; below 300 m pollution is trapped), with temperature
   and humidity on hover. From Open-Meteo (free, no key), saved hourly in `data/weather_YYYY-MM.csv`.
@@ -409,7 +423,8 @@ smaller cities have only a handful. With fewer monitors, "your area" covers a wi
 
 `config.json` (keys, tokens, phone topic), `data/` (recordings, indoor logs) and logs are in
 `.gitignore` and never leave your machine, except for the requests the app makes to the data
-sources and, if you enable it, the messages it sends to your ntfy topic.
+sources and, if you enable it, the messages it sends to your ntfy topic. API keys are blanked out
+(`token=***`) in error messages and in `dashboard.log`, because request errors quote the full URL.
 
 ---
 
@@ -432,10 +447,13 @@ aqi-dashboard/
 ├── indoor.py              # optional smart-purifier logging
 ├── evaluate.py            # daily accuracy / robustness / data-health report
 ├── method_test.py         # leave-one-out + fault-injection tests (see METHOD_TEST.md)
+├── area_test.py           # the same tests for other locations (needs internet + OpenAQ key)
+├── station_audit.py       # each nearby monitor vs its neighbours: coverage, stuck values, bias
 ├── history_compare.py     # same dates, past years (monitors + satellite model)
-├── waqi.py · openaq.py · openweather.py · iqair.py · aggregator.py · geocoder.py
+├── waqi.py · openaq.py · openweather.py · iqair.py · aggregator.py · geocoder.py · geolocation.py · cache.py
 ├── purifier_probe.py · purifier_net_check.py   # purifier connection helpers
-├── setup_venv.bat · Start AQI Dashboard.bat · setup_autostart.py · uninstall_autostart.py
+├── setup_venv.bat · Start AQI Dashboard.bat · Compare past Novembers.bat
+├── autostart.py · setup_autostart.py · uninstall_autostart.py
 └── config.example.json
 ```
 

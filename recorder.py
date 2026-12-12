@@ -53,6 +53,7 @@ METHOD_COLS = {   # method -> (pm25, pm10, aqi) columns in readings_*.csv
     "idw":    ("pm25_idw", "pm10_idw", "aqi_idw"),
 }
 METHOD_NAMES = {"median": "median", "mean": "average", "idw": "distance-weighted average"}
+WAQI_STALE_HOURS = 2   # live median ignores a monitor whose WAQI report is this much older than the newest
 LIVE_FIELDS = [
     "target", "polled_at_local", "station_time_local", "waqi_station", "waqi_uid",
     "waqi_aqi", "waqi_pm25_subindex", "waqi_dominant", "waqi_url", "waqi_parts",
@@ -534,6 +535,14 @@ class Recorder:
         if not picked:
             return None
         times = [v[2] for v in picked.values() if v[2]]
+        if times:                                 # a monitor WAQI hasn't updated (stuck value) would drag the
+            newest = max(times)                   # median with an hours-old number: keep only monitors within
+            fresh = {h: v for h, v in picked.items()   # 2 h of the newest report
+                     if v[2] and newest - v[2] <= timedelta(hours=WAQI_STALE_HOURS)}
+            dropped = [_short_name(v[0]) for h, v in picked.items() if h not in fresh]
+            if dropped:
+                log.info("recorder: WAQI live median skips stale %s", ", ".join(dropped))
+            picked = fresh or picked
         t = max(times).astimezone().strftime("%Y-%m-%d %H:%M:%S") if times else ""
         raw = [v[3] for v in picked.values() if v[3] is not None]
         return {"aqi": round(statistics.median(v[1] for v in picked.values())), "uid": "median",

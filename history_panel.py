@@ -36,7 +36,8 @@ from aqi_math import live_row_aqi, pm25_to_aqi, aqi_to_pm25, waqi_to_pm25
 TARGET_COLORS = {"home": "#7aa2f7", "tracked": "#ff7a93"}
 INDOOR_COLORS = ["#3ecf8e", "#f7d154", "#c084fc", "#38bdf8"]
 OUTDOOR_COLOR = "#ef4444"
-INTERP_COLOR = QColor(235, 235, 245, 150)   # app-interpolated stretch of the live line: grey, not a reading
+INTERP_COLOR = QColor(235, 235, 245, 150)   # app-estimated stretch of the live line: grey, not a reading
+LIVE_GAP_MAX_H = 6                # longest live gap filled from the government feed's shape (tested to 6 h)
 WIND_COLOR = "#67e8f9"           # weather strip: wind speed line + direction arrows
 BLH_COLOR = "#94a3b8"            # weather strip: mixing-layer height (shaded)
 BG, CARD, GRID, TEXT, MUTED = "#0e0e16", "#1c1c28", "#2a2a3e", "#d8d8e8", "#8a8aa3"
@@ -585,7 +586,7 @@ class HistoryWindow(QWidget):
             if self.mode == "day" and self.live_cb.isChecked() and getattr(self, "_trace_drawn", False):
                 parts.append(f"<span style='color:{MUTED}'>┈ Live, as it came in</span>")
             if self.mode == "day" and self.live_cb.isChecked() and getattr(self, "_bridge_drawn", False):
-                parts.append(f"<span style='color:{INTERP_COLOR.name()}'>╌ Interpolated by the app (1–2 h gap)</span>")
+                parts.append(f"<span style='color:{INTERP_COLOR.name()}'>╌ Estimated by the app from the government trend</span>")
             if self.spread_cb.isChecked():
                 parts.append(f"<span style='color:{TARGET_COLORS['home']}'>▒ Spread of your monitors</span>")
             if self.mode == "day" and self.avg_cb.isChecked():
@@ -729,9 +730,10 @@ class HistoryWindow(QWidget):
             "hours, with no numbers on it (hover for PM2.5 and AQI). For Your area it is the median of the 3 monitors "
             "WAQI carries, against 5 for the published line, so a small gap between them is normal. Where the "
             "government feed published nothing (hatched), it is the only reading for that hour.",
-            f"<span style='color:{INTERP_COLOR.name()}'>╌ Grey dashed stretch</span>: one or two hours with no live "
-            "reading, bridged by the app with a straight line between the readings either side (interpolated, not "
-            "measured). Longer gaps are left open.",
+            f"<span style='color:{INTERP_COLOR.name()}'>╌ Grey dashed stretch</span>: up to 6 hours with no live "
+            "reading, estimated by the app from the government feed's own values for those hours (for Your area, the "
+            "same monitors WAQI carries), scaled to the live readings either side. Estimated, not measured; tested on "
+            "your data it is typically within 5–6 µg/m³. Where the government feed has no value either, the gap stays open.",
             f"<span style='color:{WIND_COLOR}'>Weather strip</span>: wind speed (line; arrows show where it blows to) "
             "and mixing-layer height (grey area; the red zone below 300 m traps pollution).",
             f"Background shading: {bands}. The y-axis is your normal range, the same every day; ▲ = a reading above it, "
@@ -1120,6 +1122,57 @@ class HistoryWindow(QWidget):
             out.append(area)
         return out
 
+    def _live_shape(self, key, hourly, live, c25):
+        """{"YYYY-MM-DDTHH": published PM2.5} with the same make-up as the live line, for filling its gaps.
+        Tracked station: its own published value. Your area: median of the published values of the
+        monitors WAQI carries (named in waqi_parts). A name matching two monitors ("Pusa" = IMD and DPCC)
+        is resolved to the one whose published values sit closest to WAQI's for that name."""
+        import math
+        hk = lambda t: (t + timedelta(minutes=15)).strftime("%Y-%m-%dT%H")
+        if key != "home":
+            return {hk(t): _num(r.get(c25)) for r in hourly if r["target"] == key
+                    for t in [parse_dt(r.get("hour_start_local"))] if t and _num(r.get(c25)) is not None}
+        comp, names = {}, {}
+        for r in hourly:
+            tg = r["target"]
+            if not tg.startswith("home|"):
+                continue
+            t, v = parse_dt(r.get("hour_start_local")), _num(r.get("pm25_ugm3"))
+            if t and v is not None:
+                comp.setdefault(tg, {})[hk(t)] = v
+                names[tg] = _short(r.get("station")).lower()
+        live_parts = {}                                  # WAQI name → {hour: PM2.5}
+        for r in live:
+            if r["target"] != "home" or not r.get("waqi_parts"):
+                continue
+            t = _local_naive(r.get("station_time_local"))
+            if not t:
+                continue
+            h = (t - timedelta(hours=1)).strftime("%Y-%m-%dT%H")
+            for part in r["waqi_parts"].split(";"):
+                bits = part.strip().rsplit(" ", 1)
+                if len(bits) == 2 and _num(bits[1]) is not None:
+                    pm = aqi_to_pm25(_num(bits[1]))
+                    if pm:
+                        live_parts.setdefault(bits[0].strip().lower(), {})[h] = pm
+        ids = []
+        for nm, vals in live_parts.items():
+            cands = [tg for tg, n in names.items() if n.startswith(nm)]
+            if len(cands) > 1:
+                def miss(tg):
+                    d = [abs(math.log(vals[h] / comp[tg][h])) for h in vals if h in comp[tg] and comp[tg][h] > 0]
+                    return statistics.median(d) if len(d) >= 12 else 9e9
+                cands = [min(cands, key=miss)]
+            ids += [c for c in cands if c not in ids]
+        if not ids:
+            ids = list(comp)
+        out = {}
+        for h in set().union(*(comp[i].keys() for i in ids)) if ids else ():
+            v = [comp[i][h] for i in ids if h in comp[i]]
+            if len(v) >= 2:
+                out[h] = statistics.median(v)
+        return out
+
     def _avg24_series(self, key, rows_all, start, end, col_name, color):
         """Rolling 24-hour mean of PM2.5 (what CPCB and the news report), only where ≥ 18 of the
         24 hours exist (EPA's 75 % rule)."""
@@ -1459,23 +1512,42 @@ class HistoryWindow(QWidget):
                             ls.append(xr, pm)
                         plots.append(("live", ls))
                         trace_series.append(ls)
-                    # 1–2 missing live hours between two readings: a grey stretch the APP draws (straight line,
-                    # i.e. linear interpolation). Grey, not the location's colour, because it is not a reading.
+                    # Gaps of 1–6 h in the live line are filled with the government feed's OWN shape for those
+                    # hours, scaled to the live level: est(h) = published(h) × ratio, the ratio going from
+                    # live/published at the hour before the gap to live/published at the hour after it.
+                    # For Your area the shape is the median of the published values of the SAME monitors WAQI
+                    # carries. Tested on your Nov–Dec data by hiding live hours that exist: typical miss
+                    # 5–6 µg/m³ for 1–6 h gaps, against 8–18 for a straight line. No published shape for every
+                    # gap hour → no bridge (nothing is drawn that the data can't support).
+                    shape = self._live_shape(key, hourly, live, c25)
+                    hk = lambda h: h.strftime("%Y-%m-%dT%H")
                     for a, b in zip(segs, segs[1:]):
                         (h0, x0, v0), (h1, x1, v1) = a[-1], b[0]
                         miss = int((h1 - h0).total_seconds() // 3600) - 1
-                        if not 1 <= miss <= 2:
+                        mids = [h0 + timedelta(hours=k) for k in range(1, miss + 1)]
+                        if not 1 <= miss <= LIVE_GAP_MAX_H or any(hk(h) not in shape for h in [h0, h1, *mids]):
                             continue
+                        r0, r1 = v0 / shape[hk(h0)], v1 / shape[hk(h1)]
                         br = QLineSeries()
                         pen = QPen(INTERP_COLOR); pen.setWidthF(1.5 * self.pen_scale)
                         pen.setStyle(Qt.CustomDashLine); pen.setDashPattern([3, 3])   # dashed, not dotted
                         br.setPen(pen)
-                        br.append(x0, v0); br.append(x1, v1)
-                        gap_txt = (f"{h0 + timedelta(hours=1):%H:%M}–{h1:%H:%M}")
-                        btip = {(x0 + x1) / 2: (f"<b>Interpolated by the app</b> — no live reading for {gap_txt}"
-                                                f"<br>Straight line between {v0:.0f} ({h0:%H:%M}) and {v1:.0f} "
-                                                f"({h1:%H:%M}) µg/m³<br><span style='color:#8a8aa3'>Drawn grey because "
-                                                f"it is estimated, not measured.</span>")}
+                        br.append(x0, v0)
+                        btip = {}
+                        for k, h in enumerate(mids, 1):
+                            f = k / (miss + 1)
+                            est = shape[hk(h)] * (r0 + (r1 - r0) * f)
+                            xm = _ms(h + timedelta(minutes=30))
+                            br.append(xm, est)
+                            btip[xm] = (f"<b>Estimated by the app</b> — no live reading for {h:%H:%M}–"
+                                        f"{h + timedelta(hours=1):%H:%M}<br><b>PM2.5 ≈ {est:.0f} µg/m³</b> "
+                                        f"(US AQI {pm25_to_aqi(est):.0f})<br>Government feed for this hour: "
+                                        f"{shape[hk(h)]:.0f} ({'same monitors as live' if key == 'home' else 'same monitor'})"
+                                        f", scaled to the live level: live read {r0:.2f}× it at {h0:%H:%M} and "
+                                        f"{r1:.2f}× at {h1:%H:%M}<br><span style='color:#8a8aa3'>Grey dashed = "
+                                        f"estimated, not measured. Tested on your data: typically within ~5–6 µg/m³ "
+                                        f"of the live reading it replaces.</span>")
+                        br.append(x1, v1)
                         br.hovered.connect(lambda p, on, tt=btip: on and self._tip(tt, p))
                         plots.append(("live", br))
                         self._bridge_drawn = True

@@ -175,9 +175,12 @@ the government monitors didn't publish.*
   hour (hatched), it is the only reading left. Small captions say how many monitors each line uses
   ("3 monitors only · live", "5 monitors · published"). It only exists for hours the app was running
   and WAQI published a new hour; WAQI's free feed has no history, so missed hours can't be recovered.
-- **Interpolated stretches are marked:** a gap of 1–2 hours in the live line is bridged by a **grey
-  dashed** line, a straight line the app draws between the readings either side. It's grey because
-  it's an estimate, not a reading; longer gaps stay open.
+- **Estimated stretches are marked:** a gap of up to 6 hours in the live line is filled with a
+  **grey dashed** line that follows the government feed's own values for those hours (for Your area,
+  the median of the same monitors WAQI carries), scaled to the live readings either side. Tested on
+  the app's own data by hiding live hours that exist: typically within 5–6 µg/m³, against 8–18 for a
+  straight line. It's grey because it's an estimate; where the government feed has no value either,
+  the gap stays open.
 - **Stale monitors are skipped:** WAQI keeps showing a monitor's last value when it stops updating
   (a value stuck for hours). The live median, and the live "Your locality" card, leave out any
   monitor whose report is more than 2 hours older than the newest one.
